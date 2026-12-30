@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>APEX DRIVE — hand-tracked 3D car builder & endless racer</title>
+  <meta name="description" content="A three.js endless racer + car configurator controlled with your hands via MediaPipe HandLandmarker. Runs fully in the browser." />
+  <meta name="theme-color" content="#05070c" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070b12'/%3E%3Cpath d='M12 40h40l-6-12H18z' fill='%2300e5ff'/%3E%3Ccircle cx='22' cy='44' r='5' fill='%23eef3ff'/%3E%3Ccircle cx='42' cy='44' r='5' fill='%23eef3ff'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+  <!-- Critical inline styles: keep the boot/diagnostic screen readable even if
+       styles.css itself fails to load (typical GitHub Pages path mistake). -->
+  <style>
+    html, body { margin: 0; background: #05070c; color: #eef3ff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .is-hidden { display: none !important; }
+    #loading {
+      position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 16px; padding: 28px;
+      background: radial-gradient(circle at 50% 45%, #0b1220, #04060a 70%);
+      font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; color: #9aa8bd;
+      text-align: center; line-height: 1.7;
+    }
+    #loading .spinner {
+      width: 40px; height: 40px; border-radius: 50%;
+      border: 2px solid rgba(255,255,255,.12); border-top-color: #00e5ff;
+      animation: critspin .9s linear infinite;
+    }
+    #loading.stalled .spinner { animation: none; border-top-color: #ff3b52; }
+    @keyframes critspin { to { transform: rotate(360deg); } }
+    #loading code { color: #00e5ff; background: rgba(0,229,255,.1); padding: 1px 5px; border-radius: 4px; }
+    #loading-text { max-width: 62ch; text-transform: none; letter-spacing: 0; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three/three.module.js",
+        "three/addons/": "./vendor/three/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app">
+    <canvas id="scene"></canvas>
+
+    <!-- shown when the page is embedded in an iframe that blocks the camera -->
+    <div id="embed-warn" class="embed-warn is-hidden">
+      <strong>Camera is blocked here</strong>
+      <span>This page is running inside an embedded preview pane. Steer with the keyboard/pointer now, or
+      <a id="embed-open" href="#" target="_blank" rel="noopener">open the game in its own tab ↗</a> to use hand tracking (needs HTTPS + camera permission).</span>
+    </div>
+
+    <!-- screen-space feedback layers -->
+    <div id="edge-glow" class="edge-glow" aria-hidden="true"></div>
+    <div id="flash" class="flash" aria-hidden="true"></div>
+
+    <!-- ============================ HUD ============================ -->
+    <header id="hud" class="hud is-hidden">
+      <div class="hud-cluster">
+        <div class="stat">
+          <span class="k">Score</span>
+          <span class="v" id="hud-score">0</span>
+        </div>
+        <div class="stat">
+          <span class="k">Speed</span>
+          <span class="v" id="hud-speed">0<em>km/h</em></span>
+        </div>
+        <div class="stat">
+          <span class="k">Coins</span>
+          <span class="v" id="hud-coins">0</span>
+        </div>
+      </div>
+      <div class="hud-cluster right">
+        <div class="chip" id="hud-combo">×1</div>
+        <div class="boost">
+          <span class="k">Boost</span>
+          <div class="boost-track"><i id="hud-boost"></i></div>
+        </div>
+        <div class="src" id="hud-source">no input</div>
+      </div>
+    </header>
+
+    <!-- ==================== hand feedback overlay ==================== -->
+    <aside id="hand-panel" class="hand-panel">
+      <div class="cam-wrap">
+        <video id="cam" playsinline muted autoplay></video>
+        <canvas id="hand-canvas" width="320" height="240"></canvas>
+        <div class="cam-badge" id="hand-badge"><span class="dot"></span><span id="hand-status">Hand control off</span></div>
+        <div class="lost-msg" id="cam-lost">CAMERA OFF<br /><small>keyboard + touch still drive</small></div>
+      </div>
+      <div class="hand-foot">
+        <span id="gesture">—</span>
+        <span id="hand-fps">0 fps</span>
+      </div>
+      <div class="conf-bar"><i id="conf-fill"></i></div>
+      <button id="btn-hand-toggle" class="mini-btn" type="button">Enable hand control</button>
+      <div class="hand-tips" id="hand-tips">
+        <b>Not tracking?</b>
+        <ul>
+          <li>Whole hand inside the box</li>
+          <li>Face a light (backlight kills it)</li>
+          <li>Palm toward the camera</li>
+          <li>One hand, ~50–80 cm away</li>
+        </ul>
+      </div>
+    </aside>
+
+    <!-- ====================== tracking-lost banner ====================== -->
+    <div id="hand-lost" class="hand-lost is-hidden">
+      <strong>HAND LOST</strong>
+      <span>steering with keyboard / pointer — hold your hand up to re-acquire</span>
+    </div>
+
+    <div id="controls-hint" class="controls-hint is-hidden">
+      <span><b>←</b><b>→</b> steer</span>
+      <span><b>↑</b> boost</span>
+      <span><b>↓</b> brake</span>
+      <i></i>
+      <span><b>palm →</b> steer</span>
+      <span><b>open hand</b> boost</span>
+      <span><b>fist</b> brake</span>
+    </div>
+
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+
+    <!-- ============================ menu ============================ -->
+    <section id="screen-menu" class="screen menu">
+      <div class="menu-inner">
+        <div class="logo">APEX<em>DRIVE</em></div>
+        <p class="tagline">A hand-tracked 3D car builder and endless highway racer</p>
+        <div class="menu-actions">
+          <button id="btn-race" class="btn primary" type="button">
+            <span>Start driving</span><small>MediaPipe hand control</small>
+          </button>
+          <button id="btn-garage" class="btn" type="button">
+            <span>Configurator</span><small>build & paint the car</small>
+          </button>
+          <button id="btn-hands-menu" class="btn ghost" type="button">
+            <span>Enable hand control</span><small>camera + MediaPipe</small>
+          </button>
+        </div>
+        <ul class="keyhelp">
+          <li><kbd>←</kbd><kbd>→</kbd> steer</li>
+          <li><kbd>↑</kbd> boost</li>
+          <li><kbd>↓</kbd> brake</li>
+          <li>or move your hand</li>
+        </ul>
+        <p class="fineprint">three.js · MediaPipe HandLandmarker · no server, no uploads — everything runs locally</p>
+      </div>
+    </section>
+
+    <!-- ========================== configurator ========================== -->
+    <section id="screen-garage" class="screen garage is-hidden">
+      <button id="btn-menu-back" class="btn tiny ghost" type="button">← menu</button>
+      <aside class="panel" id="config-panel">
+        <header class="panel-head">
+          <h1>Build</h1>
+          <div class="presets" id="preset-row"></div>
+        </header>
+        <div class="panel-body" id="config-groups"></div>
+        <footer class="panel-foot">
+          <button id="btn-random" class="btn tiny" type="button">Randomise</button>
+          <button id="btn-reset" class="btn tiny ghost" type="button">Reset</button>
+          <button id="btn-race-from-garage" class="btn tiny primary" type="button">Race this build →</button>
+        </footer>
+      </aside>
+      <div class="garage-hint">drag to orbit · scroll to zoom</div>
+    </section>
+
+    <!-- =========================== game over =========================== -->
+    <section id="screen-over" class="screen over is-hidden">
+      <div class="over-card">
+        <h2>WRECKED</h2>
+        <div class="score-grid">
+          <div><span class="k">Score</span><span class="v" id="over-score">0</span></div>
+          <div><span class="k">Best</span><span class="v" id="over-best">0</span></div>
+          <div><span class="k">Distance</span><span class="v" id="over-dist">0<em>m</em></span></div>
+          <div><span class="k">Coins</span><span class="v" id="over-coins">0</span></div>
+        </div>
+        <div class="menu-actions">
+          <button id="btn-retry" class="btn primary" type="button"><span>Run again</span><small>tap / press space</small></button>
+          <button id="btn-garage-from-over" class="btn" type="button"><span>Garage</span></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================ loader ============================ -->
+    <div id="loading" class="loading">
+      <div class="spinner"></div>
+      <span id="loading-text">Generating textures…</span>
+    </div>
+
+    <!-- in-game utility bar -->
+    <div id="utility" class="utility is-hidden">
+      <button id="btn-hands" class="icon-btn" type="button" title="Toggle hand control">✋</button>
+      <button id="btn-help" class="icon-btn" type="button" title="Controls">?</button>
+      <button id="btn-pause" class="icon-btn" type="button" title="Pause">❚❚</button>
+      <button id="btn-mute" class="icon-btn" type="button" title="Mute">♪</button>
+      <button id="btn-exit" class="icon-btn" type="button" title="Quit to menu">⌂</button>
+    </div>
+  </div>
+
+  <script>
+    /* Self-diagnosis: runs as a classic script so it works even when the
+       ES modules 404 or the page is embedded in a camera-blocking iframe. */
+    (function () {
+      var embedded = false;
+      try { embedded = window.self !== window.top; } catch (e) { embedded = true; }
+      window.__EMBEDDED__ = embedded;
+      var reported = false;
+
+      function showEmbed() {
+        var el = document.getElementById('embed-warn');
+        if (el) el.classList.remove('is-hidden');
+        var a = document.getElementById('embed-open');
+        if (a) a.href = location.href;
+      }
+
+      function render(html) {
+        var l = document.getElementById('loading');
+        var t = document.getElementById('loading-text');
+        if (l) { l.classList.remove('done', 'is-hidden'); l.classList.add('stalled'); }
+        if (t) t.innerHTML = html;
+      }
+
+      function probe() {
+        var files = [
+          'src/main.js',
+          'styles.css',
+          'vendor/three/three.module.js',
+          'vendor/mediapipe/vision_bundle.mjs',
+          'assets/hand_landmarker.task'
+        ];
+        return Promise.all(files.map(function (f) {
+          return fetch(f, { cache: 'no-store' }).then(function (r) {
+            return { f: f, ok: r.ok, status: r.status };
+          }).catch(function () { return { f: f, ok: false, status: 'blocked' }; });
+        }));
+      }
+
+      window.__diagnose = function () {
+        if (reported) return;
+        reported = true;
+        probe().then(function (res) {
+          var missing = res.filter(function (r) { return !r.ok; });
+          var parts = [];
+
+          if (embedded) {
+            parts.push('This page is inside an embedded frame — camera and modules are blocked here. Open it in its own tab.');
+          }
+
+          if (missing.length) {
+            parts.push('<b style="color:#ffb020">Missing at this URL:</b><br>' +
+              missing.map(function (m) { return m.f + ' &nbsp;<span style="opacity:.6">(' + m.status + ')</span>'; }).join('<br>'));
+            parts.push('The page loaded but its files are at a different level.<br>' +
+              'If you uploaded the <b>apex-drive</b> folder into your repo, open <code>https://&lt;user&gt;.github.io/&lt;repo&gt;/<b>apex-drive</b>/</code> — ' +
+              'or move <code>index.html</code>, <code>src/</code>, <code>vendor/</code> and <code>assets/</code> to the repository root.');
+          } else {
+            parts.push('All files loaded, so the engine itself did not start.<br>Open DevTools (F12) → Console — the exact WebGL / module error is there.');
+          }
+          render(parts.join('<br><br>'));
+        });
+      };
+
+      window.__moduleFailed = window.__diagnose;
+
+      window.addEventListener('DOMContentLoaded', function () {
+        if (embedded) showEmbed();
+        setTimeout(function () { if (!window.APEX) window.__diagnose(); }, 12000);
+      });
+    })();
+  </script>
+  <noscript><p style="color:#fff;font-family:sans-serif;padding:2rem">This game needs JavaScript and WebGL.</p></noscript>
+  <script type="module" src="./src/main.js" onerror="window.__moduleFailed && window.__moduleFailed()"></script>
+</body>
+</html>
